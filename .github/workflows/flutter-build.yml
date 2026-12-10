@@ -1,6 +1,7 @@
 name: Build the flutter version of the RustDesk
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - every1s/integration
@@ -73,6 +74,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check branch for a manual desktop build
+        if: ${{ github.event_name == 'workflow_dispatch' && contains(github.workflow_ref, '/.github/workflows/flutter-build.yml@') && github.ref != 'refs/heads/every1s/integration' }}
+        run: |
+          echo '::error::Select the every1s/integration branch for this manual build.'
+          exit 1
+
       - name: Checkout source code
         if: env.PUBLISH_UPDATE_METADATA == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -338,6 +345,8 @@ jobs:
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
 
       - name: Build rustdesk
+        env:
+          EVERY1S_API_URL: ${{ github.ref == 'refs/heads/every1s/integration' && vars.EVERY1S_API_URL || '' }}
         run: |
           # Windows: build RustDesk
           # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix

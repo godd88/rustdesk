@@ -14,6 +14,7 @@ import subprocess
 import argparse
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Captured at import, while cwd is still the repo root: before Python 3.9 the main script's __file__
 # stays relative (bpo-20443), so abspath() re-resolves it against the cwd -- and the ubuntu18.04
@@ -967,13 +968,29 @@ def build_flutter_arch_manjaro(version, features):
 
 
 def build_flutter_windows(version, features, skip_portable_pack):
+    flutter_command = 'flutter build windows --release'
+    api_url = os.environ.get('EVERY1S_API_URL', '').strip()
+    if api_url:
+        # The origin becomes a shell argument. Only allow HTTPS hosts and an optional port.
+        try:
+            port = urlsplit(api_url).port
+        except ValueError:
+            port = 0
+        if port == 0 or not re.fullmatch(
+            r'https://(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]{1,5})?/?', api_url
+        ):
+            sys.exit('EVERY1S_API_URL must be an HTTPS origin, such as https://example.com')
+        api_url = api_url.rstrip('/')
+        print(f'Building Windows RustDesk with every1s API at {api_url}', flush=True)
+        flutter_command += f' --dart-define=EVERY1S_API_URL={api_url}'
+
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         if not os.path.exists("target/release/librustdesk.dll"):
             print("cargo build failed, please check rust source code.")
             exit(-1)
     os.chdir('flutter')
-    system2('flutter build windows --release')
+    system2(flutter_command)
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
