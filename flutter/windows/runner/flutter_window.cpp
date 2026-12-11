@@ -14,8 +14,9 @@
 
 #include <windows.h>
 
-#include <optional>
+#include <atomic>
 #include <memory>
+#include <optional>
 
 #include "win32_desktop.h"
 
@@ -58,6 +59,8 @@ constexpr UINT kForceRedrawMaxTries = 25;
 // ForceChildRefresh(), which may block the platform thread for up to 2x100ms
 // per call (each nudge re-enters the 100ms resize wait).
 constexpr UINT kForceRedrawCheapTries = 2;
+constexpr UINT_PTR kEvery1sReplyTimerId = 0xFB16;
+constexpr UINT kEvery1sReplyIntervalMs = 16;
 
 // A nonzero intermediate width can time out before Flutter resizes its surface.
 // Restoring the old width then leaves that intermediate resize pending. Zero
@@ -82,6 +85,27 @@ void ForceChildRefresh(HWND child) {
 
 }  // namespace
 
+struct FlutterWindow::Every1sRequest {
+  using Dispatch = char* (__cdecl *)(const char*);
+  using Release = void (__cdecl *)(char*);
+
+  Every1sRequest(const std::string& input, Dispatch dispatch, Release release)
+      : input(input), dispatch(dispatch), response(nullptr, release) {}
+
+  static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) {
+    const std::unique_ptr<std::shared_ptr<Every1sRequest>> owner(
+        static_cast<std::shared_ptr<Every1sRequest>*>(context));
+    Every1sRequest& request = **owner;
+    request.response.reset(request.dispatch(request.input.c_str()));
+    request.complete.store(true, std::memory_order_release);
+  }
+
+  std::string input;
+  Dispatch dispatch;
+  std::unique_ptr<char, Release> response;
+  std::atomic<bool> complete{false};
+};
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -103,6 +127,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  RegisterEvery1sChannel();
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -164,8 +189,93 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::RegisterEvery1sChannel() {
+  // The runner loads this module before it creates the Flutter engine.
+  HMODULE rustdesk = GetModuleHandleW(L"librustdesk.dll");
+  if (!rustdesk) {
+    return;
+  }
+#pragma warning(suppress : 4191)
+  const auto dispatch = reinterpret_cast<Every1sRequest::Dispatch>(
+      GetProcAddress(rustdesk, "rustdesk_every1s_request"));
+#pragma warning(suppress : 4191)
+  const auto release = reinterpret_cast<Every1sRequest::Release>(
+      GetProcAddress(rustdesk, "rustdesk_every1s_free"));
+  if (!dispatch || !release) {
+    return;
+  }
+
+  flutter::MethodChannel<> channel(
+      flutter_controller_->engine()->messenger(),
+      "org.rustdesk.rustdesk/every1s",
+      &flutter::StandardMethodCodec::GetInstance());
+  channel.SetMethodCallHandler(
+      [this, dispatch, release](
+          const flutter::MethodCall<>& call,
+          std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() != "request") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* input = std::get_if<std::string>(call.arguments());
+        if (!input || input->empty() ||
+            input->find('\0') != std::string::npos) {
+          result->Error("invalid_request", "Expected a JSON request string.");
+          return;
+        }
+        if (every1s_request_) {
+          result->Error("bridge_busy", "A device request is already running.");
+          return;
+        }
+        HWND window = GetHandle();
+        if (!window ||
+            !SetTimer(window, kEvery1sReplyTimerId, kEvery1sReplyIntervalMs,
+                      nullptr)) {
+          result->Error("bridge_unavailable",
+                        "Could not prepare a device reply.");
+          return;
+        }
+
+        auto request =
+            std::make_shared<Every1sRequest>(*input, dispatch, release);
+        auto* context = new std::shared_ptr<Every1sRequest>(request);
+        if (!TrySubmitThreadpoolCallback(&Every1sRequest::Run, context,
+                                         nullptr)) {
+          delete context;
+          KillTimer(window, kEvery1sReplyTimerId);
+          result->Error("bridge_unavailable",
+                        "Could not start the device request.");
+          return;
+        }
+        every1s_request_ = std::move(request);
+        every1s_result_ = std::move(result);
+      });
+}
+
+void FlutterWindow::CompleteEvery1sRequest(HWND window) {
+  if (!every1s_request_ ||
+      !every1s_request_->complete.load(std::memory_order_acquire)) {
+    return;
+  }
+  KillTimer(window, kEvery1sReplyTimerId);
+  auto request = std::move(every1s_request_);
+  auto result = std::move(every1s_result_);
+  const char* response = request->response.get();
+  if (response && *response) {
+    result->Success(flutter::EncodableValue(std::string(response)));
+  } else {
+    result->Error("bridge_unavailable", "The device returned no reply.");
+  }
+}
+
 void FlutterWindow::OnDestroy() {
   KillTimer(GetHandle(), kForceRedrawTimerId);
+  KillTimer(GetHandle(), kEvery1sReplyTimerId);
+  if (every1s_result_) {
+    every1s_result_->Error("bridge_closed", "The device window closed.");
+    every1s_result_.reset();
+  }
+  every1s_request_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -177,6 +287,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Keep MethodResult access on the platform thread and allow the worker to
+  // finish without a window or Flutter engine.
+  if (message == WM_TIMER && wparam == kEvery1sReplyTimerId) {
+    CompleteEvery1sRequest(hwnd);
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

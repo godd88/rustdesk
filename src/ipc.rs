@@ -369,6 +369,10 @@ pub enum Data {
         enabled: bool,
     },
     SystemInfo(Option<String>),
+    #[cfg(windows)]
+    Every1sRequest(serde_json::Value),
+    #[cfg(windows)]
+    Every1sResponse(serde_json::Value),
     ClickTime(i64),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     MouseMoveTime(i64),
@@ -620,6 +624,10 @@ pub async fn start(postfix: &str) -> ResultType<()> {
 }
 
 pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+    #[cfg(windows)]
+    if postfix.is_empty() {
+        crate::every1s::recover_interrupted().await;
+    }
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -650,6 +658,11 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                     break;
                                 }
                                 Ok(Some(data)) => {
+                                    #[cfg(windows)]
+                                    if matches!(&data, Data::Every1sRequest(_)) && !postfix.is_empty()
+                                    {
+                                        break;
+                                    }
                                     // On Linux/macOS, the protected `_service` channel is used only for
                                     // syncing config between root service and the active user process.
                                     //
@@ -852,6 +865,11 @@ impl Drop for CheckIfRestart {
 
 async fn handle(data: Data, stream: &mut Connection) {
     match data {
+        #[cfg(windows)]
+        Data::Every1sRequest(request) => {
+            let result = crate::every1s::handle(request, stream.peer_pid()).await;
+            allow_err!(stream.send(&Data::Every1sResponse(result)).await);
+        }
         Data::SystemInfo(_) => {
             let info = format!(
                 "log_path: {}, config: {}, username: {}",

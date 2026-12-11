@@ -362,6 +362,12 @@ pub fn get_options() -> String {
     serde_json::to_string(&m).unwrap_or_default()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn sync_host_options(options: HashMap<String, String>) {
+    *OPTIONS.lock().unwrap() = options;
+    *OPTION_SYNCED.lock().unwrap() = true;
+}
+
 #[inline]
 pub fn test_if_valid_server(host: String, test_with_proxy: bool) -> String {
     hbb_common::socket_client::test_if_valid_server(&host, test_with_proxy)
@@ -1425,8 +1431,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
-                                *OPTIONS.lock().unwrap() = v;
-                                *OPTION_SYNCED.lock().unwrap() = true;
+                                sync_host_options(v);
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
                                 if name == "id" {

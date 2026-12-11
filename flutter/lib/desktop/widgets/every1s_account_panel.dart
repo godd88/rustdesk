@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -255,12 +256,44 @@ String _errorMessage(String code) {
 
 class _WindowsEvery1sDevice implements Every1sDevice {
   static const _channel = MethodChannel('org.rustdesk.rustdesk/every1s');
+  Future<bool>? _support;
+
+  Future<T?> _request<T>(String method, [Map<String, String>? args]) async {
+    final response = await _channel.invokeMethod<String>(
+      'request',
+      jsonEncode({'method': method, 'args': args}),
+    );
+    if (response == null) throw const Every1sFailure('invalid_response');
+
+    final Object? envelope;
+    try {
+      envelope = jsonDecode(response);
+    } on FormatException {
+      throw const Every1sFailure('invalid_response');
+    }
+    if (envelope is! Map<String, dynamic>) {
+      throw const Every1sFailure('invalid_response');
+    }
+    final error = envelope['error'];
+    if (error is String) {
+      throw PlatformException(code: 'every1s_native_error', message: error);
+    }
+    final result = envelope['result'];
+    if (!envelope.containsKey('result') || (result != null && result is! T)) {
+      throw const Every1sFailure('invalid_response');
+    }
+    return result as T?;
+  }
 
   @override
-  Future<bool> isSupported() async {
+  Future<bool> isSupported() => _support ??= _probeSupport().then((supported) {
+        if (!supported) _support = null;
+        return supported;
+      });
+
+  Future<bool> _probeSupport() async {
     try {
-      return await _channel
-              .invokeMethod<int>('capabilities')
+      return await _request<int>('capabilities')
               .timeout(const Duration(seconds: 3)) ==
           1;
     } on MissingPluginException {
@@ -269,12 +302,14 @@ class _WindowsEvery1sDevice implements Every1sDevice {
       return false;
     } on TimeoutException {
       return false;
+    } on Every1sFailure {
+      return false;
     }
   }
 
   @override
   Future<Every1sBinding?> binding(String email) async {
-    final data = await _channel.invokeMapMethod<String, dynamic>(
+    final data = await _request<Map<String, dynamic>>(
       'binding',
       {'email': email},
     );
@@ -287,16 +322,17 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   }
 
   @override
-  Future<void> beginSetup(String email, String idServer, String key) =>
-      _channel.invokeMethod<void>('beginSetup', {
-        'email': email,
-        'id_server': idServer,
-        'key': key,
-      });
+  Future<void> beginSetup(String email, String idServer, String key) async {
+    await _request<Object>('beginSetup', {
+      'email': email,
+      'id_server': idServer,
+      'key': key,
+    });
+  }
 
   @override
   Future<Every1sRegistration> registration(String sessionDigest) async {
-    final data = await _channel.invokeMapMethod<String, dynamic>(
+    final data = await _request<Map<String, dynamic>>(
       'registration',
       {'session_sha256': sessionDigest},
     );
@@ -310,7 +346,7 @@ class _WindowsEvery1sDevice implements Every1sDevice {
 
   @override
   Future<String> sign(String message) async {
-    final signature = await _channel.invokeMethod<String>('sign', {
+    final signature = await _request<String>('sign', {
       'message': message,
     });
     if (signature == null || signature.isEmpty) {
@@ -320,25 +356,29 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   }
 
   @override
-  Future<void> rememberBinding(String email, Every1sBinding binding) =>
-      _channel.invokeMethod<void>('rememberBinding', {
-        'email': email,
-        'rustdesk_id': binding.id,
-        'region': binding.region.code,
-      });
+  Future<void> rememberBinding(String email, Every1sBinding binding) async {
+    await _request<Object>('rememberBinding', {
+      'email': email,
+      'rustdesk_id': binding.id,
+      'region': binding.region.code,
+    });
+  }
 
   @override
-  Future<void> forgetBinding(String email) =>
-      _channel.invokeMethod<void>('forgetBinding', {'email': email});
+  Future<void> forgetBinding(String email) async {
+    await _request<Object>('forgetBinding', {'email': email});
+  }
 
   @override
-  Future<void> applyRelay(String address, Every1sRegion region) =>
-      _channel.invokeMethod<void>('applyRelay', {
-        'relay_server': address,
-        'region': region.code,
-      });
+  Future<void> applyRelay(String address, Every1sRegion region) async {
+    await _request<Object>('applyRelay', {
+      'relay_server': address,
+      'region': region.code,
+    });
+  }
 
   @override
-  Future<void> restoreNetwork() =>
-      _channel.invokeMethod<void>('restoreNetwork');
+  Future<void> restoreNetwork() async {
+    await _request<Object>('restoreNetwork');
+  }
 }

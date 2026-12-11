@@ -117,11 +117,16 @@ fn password(config: &Config) -> ResultType<Password> {
     Ok(serde_json::from_value(serde_json::to_value(config)?)?)
 }
 
-pub(super) fn effective_options(options: HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn effective_options(options: HashMap<String, String>) -> HashMap<String, String> {
     let mut effective = config::DEFAULT_SETTINGS.read().unwrap().clone();
     effective.extend(options);
     effective.extend(config::OVERWRITE_SETTINGS.read().unwrap().clone());
     effective
+}
+
+pub(crate) fn stored_options() -> ResultType<HashMap<String, String>> {
+    let options: Options = read(&Config2::file())?;
+    Ok(effective_options(options.options))
 }
 
 fn normalize(mut password: Password, on_disk: bool) -> (Option<[u8; 32]>, String) {
@@ -192,12 +197,7 @@ fn build(
 
 pub fn snapshot() -> ResultType<Snapshot> {
     let current = build(password(&Config::get())?, Config::get_options(), false)?;
-    let stored_options: Options = read(&Config2::file())?;
-    let stored = build(
-        read(&Config::file())?,
-        effective_options(stored_options.options),
-        true,
-    )?;
+    let stored = build(read(&Config::file())?, stored_options()?, true)?;
     if !utils::memcmp(&current.scope, &stored.scope)
         || current.validity_days != stored.validity_days
     {

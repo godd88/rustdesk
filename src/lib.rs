@@ -23,6 +23,10 @@ pub use self::rendezvous_mediator::*;
 pub mod common;
 #[cfg(not(any(target_os = "ios")))]
 pub mod ipc;
+#[cfg(windows)]
+mod every1s;
+#[cfg(windows)]
+mod every1s_device;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",

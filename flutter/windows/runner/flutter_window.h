@@ -3,6 +3,7 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_result.h>
 
 #include <memory>
 
@@ -23,11 +24,18 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  struct Every1sRequest;
+  void RegisterEvery1sChannel();
+  void CompleteEvery1sRequest(HWND window);
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  std::shared_ptr<Every1sRequest> every1s_request_;
+  std::unique_ptr<flutter::MethodResult<>> every1s_result_;
 
   // Whether the engine has generated its first frame. Note that a generated
   // frame is not necessarily presented: the resize synchronization may reject
