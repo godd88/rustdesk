@@ -253,7 +253,9 @@ class Every1sAccount {
       throw const Every1sFailure('invalid_response');
     }
     final address = requiredEvery1sField(response, 'relay_server');
-    if (auth != true) return (address: address, allowed: const []);
+    if (auth != true) {
+      return (address: address, allowed: const <String>[]);
+    }
     final servers = response['relay_servers'];
     if (servers is! List ||
         servers.any((value) => value is! String || value.isEmpty) ||
