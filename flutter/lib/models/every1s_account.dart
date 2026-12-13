@@ -36,7 +36,8 @@ abstract class Every1sDevice {
   Future<void> forgetBinding(String email);
 
   // Applies the address and records the region together in native storage.
-  Future<void> applyRelay(String address, Every1sRegion region);
+  Future<void> applyRelay(String address, Every1sRegion region,
+      {required List<String> allowedRelays});
 
   // Restores the journaled settings, disables paid mode, and keeps the binding.
   Future<void> restoreNetwork();
@@ -141,7 +142,7 @@ class Every1sAccount {
     final status = _readStatus(response);
     final previous = await _device.binding(email);
     final region = previous?.region ?? Every1sRegion.northAmerica;
-    final relayAddress = await _relayAddress(token, region);
+    final relay = await _relayConfig(token, region);
     final digest = sha256.convert(utf8.encode(token)).toString();
 
     _needsRestore = true;
@@ -164,7 +165,8 @@ class Every1sAccount {
         email,
         (id: registration.id, region: region),
       );
-      await _device.applyRelay(relayAddress, region);
+      await _device.applyRelay(relay.address, region,
+          allowedRelays: relay.allowed);
       _id = registration.id;
     } catch (_) {
       await _restore();
@@ -180,8 +182,8 @@ class Every1sAccount {
   }
 
   Future<void> selectRegion(Every1sRegion region) async {
-    final relayAddress = await _relayAddress(_requireToken(), region);
-    await _device.applyRelay(relayAddress, region);
+    final relay = await _relayConfig(_requireToken(), region);
+    await _device.applyRelay(relay.address, region, allowedRelays: relay.allowed);
     _region = region;
   }
 
@@ -239,13 +241,26 @@ class Every1sAccount {
     return token;
   }
 
-  Future<String> _relayAddress(String token, Every1sRegion region) async {
+  Future<({String address, List<String> allowed})> _relayConfig(
+      String token, Every1sRegion region) async {
     final response = await _api._send(
       'region',
       token: token,
       body: {'region': region.code},
     );
-    return requiredEvery1sField(response, 'relay_server');
+    final auth = response['relay_auth'];
+    if (response.containsKey('relay_auth') && auth is! bool) {
+      throw const Every1sFailure('invalid_response');
+    }
+    final address = requiredEvery1sField(response, 'relay_server');
+    if (auth != true) return (address: address, allowed: const []);
+    final servers = response['relay_servers'];
+    if (servers is! List ||
+        servers.any((value) => value is! String || value.isEmpty) ||
+        !servers.contains(address)) {
+      throw const Every1sFailure('invalid_response');
+    }
+    return (address: address, allowed: List<String>.from(servers));
   }
 
   Future<void> _bind(String token, Every1sRegistration registration) async {

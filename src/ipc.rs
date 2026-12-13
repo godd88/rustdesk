@@ -373,6 +373,10 @@ pub enum Data {
     Every1sRequest(serde_json::Value),
     #[cfg(windows)]
     Every1sResponse(serde_json::Value),
+    #[cfg(windows)]
+    Every1sRelayRequest(crate::every1s_relay::RelayRequest),
+    #[cfg(windows)]
+    Every1sRelayResponse(crate::every1s_relay::RelayReply),
     ClickTime(i64),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     MouseMoveTime(i64),
@@ -659,7 +663,10 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                 }
                                 Ok(Some(data)) => {
                                     #[cfg(windows)]
-                                    if matches!(&data, Data::Every1sRequest(_)) && !postfix.is_empty()
+                                    if matches!(
+                                        &data,
+                                        Data::Every1sRequest(_) | Data::Every1sRelayRequest(_)
+                                    ) && !postfix.is_empty()
                                     {
                                         break;
                                     }
@@ -869,6 +876,11 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::Every1sRequest(request) => {
             let result = crate::every1s::handle(request, stream.peer_pid()).await;
             allow_err!(stream.send(&Data::Every1sResponse(result)).await);
+        }
+        #[cfg(windows)]
+        Data::Every1sRelayRequest(request) => {
+            let result = crate::every1s_relay::handle(request).await;
+            allow_err!(stream.send(&Data::Every1sRelayResponse(result)).await);
         }
         Data::SystemInfo(_) => {
             let info = format!(

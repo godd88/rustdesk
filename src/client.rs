@@ -113,6 +113,27 @@ pub const SEC30: Duration = Duration::from_secs(30);
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
+pub(crate) const EVERY1S_RELAY_UUID_PREFIX: &str = "every1s-v1-";
+
+pub(crate) fn check_every1s_relay_transport(uuid: &str) -> ResultType<()> {
+    if !cfg!(windows) {
+        bail!("every1s relay is unavailable on this platform");
+    }
+    if use_ws() || Config::is_proxy() {
+        bail!("every1s relay requires a direct TCP connection to the relay");
+    }
+    let id = uuid
+        .strip_prefix(EVERY1S_RELAY_UUID_PREFIX)
+        .context("Missing every1s relay UUID prefix")?;
+    let parsed = Uuid::parse_str(id).context("Invalid every1s relay UUID")?;
+    if parsed.get_version_num() != 4
+        || parsed.get_variant() != uuid::Variant::RFC4122
+        || parsed.hyphenated().to_string() != id
+    {
+        bail!("Invalid every1s relay UUID");
+    }
+    Ok(())
+}
 
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
@@ -1126,17 +1147,50 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
+                        #[cfg(windows)]
+                        let secure_relay = !signed_id_pk.is_empty();
+                        #[cfg(windows)]
+                        let relay_switch_code = interface.get_switch_code();
+                        let relay_peer = &peer;
+                        let relay_key = &key;
+                        #[cfg(windows)]
+                        let relay_rendezvous = &rendezvous_server;
+                        #[cfg(windows)]
+                        let relay_token = &token;
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
+                                if rr.uuid.starts_with(EVERY1S_RELAY_UUID_PREFIX) {
+                                    bail!("Unexpected every1s relay response to a punch request");
+                                }
+                                #[cfg(windows)]
+                                if crate::every1s_relay::managed_relay(relay_rendezvous)
+                                    .await
+                                    .is_some()
+                                {
+                                    // A natural relay response also carries the direct candidates.
+                                    // Negotiate a paid UUID separately when racing its relay path.
+                                    let conn = Self::request_relay(
+                                        relay_peer,
+                                        rr.relay_server,
+                                        relay_rendezvous,
+                                        secure_relay,
+                                        relay_key,
+                                        relay_token,
+                                        conn_type,
+                                        &relay_switch_code,
+                                    )
+                                    .await?;
+                                    return Ok((conn, None, "Relay", false));
+                                }
+                                let conn = Self::create_relay(
+                                    relay_peer,
+                                    rr.uuid,
+                                    rr.relay_server,
+                                    relay_key,
+                                    conn_type,
+                                    my_addr.is_ipv4(),
+                                )
+                                .await?;
                                 Ok((
                                     conn,
                                     None,
@@ -1789,7 +1843,7 @@ impl Client {
     /// Request a relay connection to the server.
     async fn request_relay(
         peer: &str,
-        relay_server: String,
+        mut relay_server: String,
         rendezvous_server: &str,
         secure: bool,
         key: &str,
@@ -1802,6 +1856,18 @@ impl Client {
         let mut ipv4 = true;
 
         for i in 1..=3 {
+            #[cfg(windows)]
+            {
+                uuid = crate::every1s_relay::new_relay_uuid(rendezvous_server).await;
+            }
+            #[cfg(not(windows))]
+            {
+                uuid = Uuid::new_v4().to_string();
+            }
+            let paid = uuid.starts_with(EVERY1S_RELAY_UUID_PREFIX);
+            if paid {
+                check_every1s_relay_transport(&uuid)?;
+            }
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
             let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
                 .await
@@ -1813,7 +1879,6 @@ impl Client {
 
             ipv4 = socket.local_addr().is_ipv4();
             let mut msg_out = RendezvousMessage::new();
-            uuid = Uuid::new_v4().to_string();
             log::info!(
                 "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}",
                 i,
@@ -1826,7 +1891,11 @@ impl Client {
                 id: peer.to_owned(),
                 token: token.to_owned(),
                 uuid: uuid.clone(),
-                relay_server: relay_server.clone(),
+                relay_server: if paid {
+                    String::new()
+                } else {
+                    relay_server.clone()
+                },
                 secure,
                 switch_code: switch_code.to_owned(),
                 ..Default::default()
@@ -1839,6 +1908,12 @@ impl Client {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
                         bail!(rs.refuse_reason);
+                    }
+                    if paid {
+                        if rs.uuid != uuid || rs.relay_server.is_empty() {
+                            bail!("Invalid every1s relay response from the rendezvous server");
+                        }
+                        relay_server = rs.relay_server;
                     }
                     succeed = true;
                     break;
@@ -1861,6 +1936,12 @@ impl Client {
         ipv4: bool,
     ) -> ResultType<Stream> {
         crate::common::check_relay_uuid(&uuid)?;
+        let paid = uuid.starts_with(EVERY1S_RELAY_UUID_PREFIX);
+        if paid {
+            check_every1s_relay_transport(&uuid)?;
+            #[cfg(windows)]
+            crate::every1s_relay::require_managed_relay_target(&relay_server).await?;
+        }
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
@@ -1870,6 +1951,12 @@ impl Client {
         )
         .await
         .with_context(|| "Failed to connect to relay server")?;
+        #[cfg(windows)]
+        if paid {
+            crate::every1s_relay::authenticate_relay(&mut conn, &uuid, "controller", key, conn_type)
+                .await?;
+            return Ok(conn);
+        }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),

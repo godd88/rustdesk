@@ -258,7 +258,7 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   static const _channel = MethodChannel('org.rustdesk.rustdesk/every1s');
   Future<bool>? _support;
 
-  Future<T?> _request<T>(String method, [Map<String, String>? args]) async {
+  Future<T?> _request<T>(String method, [Map<String, Object>? args]) async {
     final response = await _channel.invokeMethod<String>(
       'request',
       jsonEncode({'method': method, 'args': args}),
@@ -370,10 +370,12 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   }
 
   @override
-  Future<void> applyRelay(String address, Every1sRegion region) async {
+  Future<void> applyRelay(String address, Every1sRegion region,
+      {required List<String> allowedRelays}) async {
     await _request<Object>('applyRelay', {
       'relay_server': address,
       'region': region.code,
+      'relay_servers': allowedRelays,
     });
   }
 

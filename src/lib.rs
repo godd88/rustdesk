@@ -27,6 +27,8 @@ pub mod ipc;
 mod every1s;
 #[cfg(windows)]
 mod every1s_device;
+#[cfg(windows)]
+mod every1s_relay;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",

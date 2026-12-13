@@ -34,6 +34,7 @@ use base::config::keys::*;
 
 use crate::{
     check_port,
+    client::{check_every1s_relay_transport, EVERY1S_RELAY_UUID_PREFIX},
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
@@ -699,10 +700,35 @@ impl RendezvousMediator {
     }
 
     async fn handle_request_relay(&self, rr: RequestRelay, server: ServerPtr) -> ResultType<()> {
-        if let Err(err) = self.check_relay_request(&rr, Instant::now()) {
-            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Ignored relay request: {}", err);
-            return Ok(());
-        }
+        let paid = rr.uuid.starts_with(EVERY1S_RELAY_UUID_PREFIX);
+        let relay_server = if paid {
+            check_every1s_relay_transport(&rr.uuid)?;
+            if rr.id != Config::get_id() {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            {
+                crate::every1s_relay::managed_relay(&self.host)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("No active every1s relay for this rendezvous server")
+                    })?
+            }
+            #[cfg(not(windows))]
+            {
+                return Ok(());
+            }
+        } else {
+            if let Err(err) = self.check_relay_request(&rr, Instant::now()) {
+                hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Ignored relay request: {}", err);
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if crate::every1s_relay::managed_relay(&self.host).await.is_some() {
+                return Ok(());
+            }
+            rr.relay_server
+        };
         let addr = AddrMangle::decode(&rr.socket_addr);
         let last = *LAST_RELAY_MSG.lock().await;
         *LAST_RELAY_MSG.lock().await = (addr, Instant::now());
@@ -717,7 +743,7 @@ impl RendezvousMediator {
 
         self.create_relay(
             rr.socket_addr.into(),
-            rr.relay_server,
+            relay_server,
             rr.uuid,
             server,
             rr.secure,
@@ -774,13 +800,20 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if initiate {
+        let paid = uuid.starts_with(EVERY1S_RELAY_UUID_PREFIX);
+        if initiate || paid {
             rr.uuid = uuid.clone();
             rr.relay_server = relay_server.clone();
             rr.set_id(Config::get_id());
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        #[cfg(windows)]
+        if initiate && !paid && crate::every1s_relay::managed_relay(&self.host).await.is_some() {
+            // Keep the original punch/WebRTC response, then let the controller
+            // negotiate a fresh explicit paid relay if direct paths fail.
+            return Ok(());
+        }
         crate::create_relay_connection(
             server,
             relay_server,

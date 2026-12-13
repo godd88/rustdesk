@@ -36,7 +36,16 @@ void main() {
           final region = jsonDecode(request.body)['region'] as String;
           regions.add(region);
           expect(request.headers['authorization'], 'Bearer test-token');
-          return _json({'relay_server': '$region.relay.example.test'});
+          return _json({
+            'relay_server': '$region.relay.example.test',
+            if (region == 'eu') ...{
+              'relay_auth': true,
+              'relay_servers': [
+                'na.relay.example.test',
+                'eu.relay.example.test',
+              ],
+            },
+          });
         case 'bind':
           expect(jsonDecode(request.body), {
             'rustdesk_id': '100101',
@@ -51,6 +60,7 @@ void main() {
 
     await account.login(' User@Example.Test ', 'password');
     expect(account.region, Every1sRegion.northAmerica);
+    expect(device.allowedRelays, isEmpty);
     expect(device.digest, sha256.convert(utf8.encode('test-token')).toString());
     expect(device.calls, [
       'setup',
@@ -60,6 +70,7 @@ void main() {
     ]);
 
     await account.selectRegion(Every1sRegion.europe);
+    expect(device.allowedRelays, ['na.relay.example.test', 'eu.relay.example.test']);
     await account.logout();
     expect(account.isLoggedIn, isFalse);
     expect(device.calls.last, 'restore');
@@ -123,6 +134,7 @@ class _Device implements Every1sDevice {
   final calls = <String>[];
   Every1sBinding? currentBinding;
   String? digest;
+  List<String> allowedRelays = [];
 
   @override
   Future<bool> isSupported() async => supported;
@@ -157,7 +169,9 @@ class _Device implements Every1sDevice {
   Future<void> forgetBinding(String email) async => currentBinding = null;
 
   @override
-  Future<void> applyRelay(String address, Every1sRegion region) async {
+  Future<void> applyRelay(String address, Every1sRegion region,
+      {required List<String> allowedRelays}) async {
+    this.allowedRelays = allowedRelays;
     currentBinding = (id: currentBinding!.id, region: region);
     calls.add('relay:$address');
   }

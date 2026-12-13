@@ -404,6 +404,12 @@ async fn create_relay_connection_(
     ipv4: bool,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
+    let paid = uuid.starts_with(crate::client::EVERY1S_RELAY_UUID_PREFIX);
+    if paid {
+        crate::client::check_every1s_relay_transport(&uuid)?;
+        #[cfg(windows)]
+        crate::every1s_relay::require_managed_relay_target(&relay_server).await?;
+    }
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
@@ -412,8 +418,20 @@ async fn create_relay_connection_(
         CONNECT_TIMEOUT,
     )
     .await?;
-    let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
+    #[cfg(windows)]
+    if paid {
+        crate::every1s_relay::authenticate_relay(
+            &mut stream,
+            &uuid,
+            "controlled",
+            &licence_key,
+            hbb_common::rendezvous_proto::ConnType::DEFAULT_CONN,
+        )
+        .await?;
+        return create_tcp_connection(server, stream, peer_addr, secure, meta).await;
+    }
+    let mut msg_out = RendezvousMessage::new();
     msg_out.set_request_relay(RequestRelay {
         licence_key,
         uuid,

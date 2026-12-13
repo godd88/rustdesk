@@ -125,6 +125,8 @@ struct Setup {
     previous: Network,
     managed: Network,
     attested_id: Option<String>,
+    #[serde(default)]
+    relay_servers: Vec<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -318,6 +320,7 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
                 previous: Network::current(),
                 managed: managed.clone(),
                 attested_id: None,
+                relay_servers: Vec::new(),
             });
             state.store().await?;
             watch_account_process(process);
@@ -378,6 +381,7 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
         "applyRelay" => {
             let region = region(args)?;
             let relay = string_arg(args, "relay_server", 512)?.to_owned();
+            let relay_servers = crate::every1s_relay::configured_relays(args, &relay)?;
             let setup = state.setup.as_mut().context("Sign in to every1s first")?;
             let previous = setup.managed.clone();
             let binding = state
@@ -393,6 +397,7 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
             let next = Network { relay, ..previous.clone() };
             binding.region = region;
             setup.managed = next.clone();
+            setup.relay_servers = relay_servers;
             if let Err(error) = apply_relay(next, &state).await {
                 previous
                     .apply()
@@ -405,6 +410,37 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
         _ => bail!("Unknown every1s request"),
     }
     Ok(Value::Null)
+}
+
+pub(crate) async fn active_relay() -> ResultType<Option<crate::every1s_relay::RelayContext>> {
+    let state = State::load().await?;
+    let Some(setup) = state.setup else {
+        return Ok(None);
+    };
+    let Some(binding) = state.bindings.get(&setup.email) else {
+        return Ok(None);
+    };
+    if setup.relay_servers.is_empty()
+        || setup.attested_id.as_deref() != Some(binding.rustdesk_id.as_str())
+        || Network::current() != setup.managed
+        || Config::get_id() != binding.rustdesk_id
+    {
+        return Ok(None);
+    }
+    Ok(Some(crate::every1s_relay::RelayContext {
+        id: binding.rustdesk_id.clone(),
+        rendezvous: setup.managed.id_server,
+        relay: setup.managed.relay,
+        allowed: setup.relay_servers,
+    }))
+}
+
+pub(crate) async fn sign_relay(id: &str, message: &str) -> ResultType<String> {
+    let key = host_config::update(device_key).await?;
+    if !active_relay().await?.is_some_and(|context| context.id == id) {
+        bail!("The every1s relay account is no longer active");
+    }
+    Ok(device::sign_message(&key, message))
 }
 
 async fn apply_relay(next: Network, state: &State) -> ResultType<()> {
