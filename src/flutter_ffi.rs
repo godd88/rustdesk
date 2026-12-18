@@ -1823,6 +1823,7 @@ pub fn main_get_last_remote_id() -> String {
 }
 
 pub fn main_get_software_update_url() {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::common::check_software_update();
 }
 

@@ -102,7 +102,6 @@ pub fn start(args: &mut [String]) {
     }
     if args.is_empty() {
         std::thread::spawn(move || check_zombie());
-        crate::common::check_software_update();
         frame.event_handler(UI {});
         frame.sciter_handler(UIHostHandler {});
         page = "index.html";
@@ -530,6 +529,10 @@ impl UI {
         get_version()
     }
 
+    fn get_build_date(&self) -> String {
+        crate::BUILD_DATE.to_string()
+    }
+
     fn get_fingerprint(&self) -> String {
         get_fingerprint()
     }
@@ -790,6 +793,7 @@ impl sciter::EventHandler for UI {
         fn get_software_update_url();
         fn get_new_version();
         fn get_version();
+        fn get_build_date();
         fn get_fingerprint();
         fn update_me(String);
         fn show_run_without_install();

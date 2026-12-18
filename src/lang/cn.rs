@@ -29,6 +29,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable TCP tunneling", "允许建立 TCP 隧道"),
         ("IP Whitelisting", "IP 白名单"),
         ("ID/Relay Server", "ID/中继服务器"),
+        ("ID/Relay Server-every1s", "ID/中继服务器-every1s"),
         ("Import server config", "导入服务器配置"),
         ("Export Server Config", "导出服务器配置"),
         ("Import server configuration successfully", "导入服务器配置信息成功"),

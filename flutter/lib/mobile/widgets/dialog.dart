@@ -54,14 +54,18 @@ void setTemporaryPasswordLengthDialog(
   }, backDismiss: true, clickMaskDismiss: true);
 }
 
-void showServerSettings(OverlayDialogManager dialogManager,
-    void Function(VoidCallback) setState) async {
+void showServerSettings(
+  OverlayDialogManager dialogManager,
+  void Function(VoidCallback) setState, {
+  bool Function()? canOpen,
+}) async {
   Map<String, dynamic> options = {};
   try {
     options = jsonDecode(await bind.mainGetOptions());
   } catch (e) {
     print("Invalid server config: $e");
   }
+  if (canOpen != null && !canOpen()) return;
   showServerSettingsWithValue(
       ServerConfig.fromOptions(options), dialogManager, setState);
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -11,6 +12,17 @@ const every1sApiUrl = String.fromEnvironment('EVERY1S_API_URL');
 
 class Every1sAccountPanel extends StatefulWidget {
   const Every1sAccountPanel({super.key});
+
+  static ValueListenable<bool> get accountOperation =>
+      _Every1sAccountPanelState._busy;
+
+  static bool get managesNetwork {
+    final session = _Every1sAccountPanelState._session;
+    return session != null && (session.isLoggedIn || session.needsRestore);
+  }
+
+  static bool get canOpenNetworkSettings =>
+      !accountOperation.value && !managesNetwork;
 
   @override
   State<Every1sAccountPanel> createState() => _Every1sAccountPanelState();
