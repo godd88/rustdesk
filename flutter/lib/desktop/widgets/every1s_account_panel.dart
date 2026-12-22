@@ -24,6 +24,8 @@ class Every1sAccountPanel extends StatefulWidget {
   static bool get canOpenNetworkSettings =>
       !accountOperation.value && !managesNetwork;
 
+  static Future<bool> initialize() => _Every1sAccountPanelState.initialize();
+
   @override
   State<Every1sAccountPanel> createState() => _Every1sAccountPanelState();
 }
@@ -32,6 +34,7 @@ class _Every1sAccountPanelState extends State<Every1sAccountPanel> {
   // The settings tab can close while a request is in flight.
   static final _busy = ValueNotifier(false);
   static Every1sAccount? _session;
+  static Future<bool>? _initializing;
 
   final _email = TextEditingController();
   final _password = TextEditingController();
@@ -42,22 +45,55 @@ class _Every1sAccountPanelState extends State<Every1sAccountPanel> {
   @override
   void initState() {
     super.initState();
+    unawaited(_checkSupport());
+  }
+
+  static Future<bool> initialize() => _initializing ??=
+      Future<bool>.microtask(_initialize).whenComplete(() {
+        _initializing = null;
+      });
+
+  static Future<bool> _initialize() async {
+    if (_busy.value) return _session != null;
+    _busy.value = true;
     try {
-      _session ??= Every1sAccount(
+      final account = _session ??= Every1sAccount(
         Every1sApi(Uri.parse(every1sApiUrl), http.Client()),
         _WindowsEvery1sDevice(),
       );
-      unawaited(_checkSupport());
-    } on FormatException {
-      _error = _errorMessage('invalid_api_url');
-    } on Every1sFailure catch (failure) {
-      _error = _errorMessage(failure.code);
+      if (!await account.isSupported()) return false;
+      await account.resume();
+      return true;
+    } finally {
+      _busy.value = false;
     }
   }
 
   Future<void> _checkSupport() async {
-    final supported = await _session!.isSupported();
-    if (mounted) setState(() => _supported = supported);
+    if (_error != null) setState(() => _error = null);
+    try {
+      final supported = await initialize();
+      if (!mounted) return;
+      setState(() => _supported = supported);
+      final account = _session;
+      if (supported &&
+          account != null &&
+          account.isLoggedIn &&
+          !account.statusKnown) {
+        await _run((a) => a.refreshStatus());
+      }
+    } on FormatException {
+      if (mounted) setState(() => _error = _errorMessage('invalid_api_url'));
+    } on Every1sFailure catch (failure) {
+      if (mounted) setState(() => _error = _errorMessage(failure.code));
+    } on PlatformException {
+      if (mounted) {
+        setState(() => _error =
+            'Could not read the every1s account from the RustDesk service.');
+      }
+    } on MissingPluginException {
+      if (mounted) setState(() => _supported = false);
+    }
   }
 
   @override
@@ -122,10 +158,15 @@ class _Every1sAccountPanelState extends State<Every1sAccountPanel> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (account != null && _supported == null)
+              if (account != null && _supported == null && _error == null)
                 const LinearProgressIndicator(),
               if (_supported == false)
                 Text(_errorMessage('native_unavailable')),
+              if (_supported == false || (_supported == null && _error != null))
+                TextButton(
+                  onPressed: busy ? null : _checkSupport,
+                  child: const Text('Retry service connection'),
+                ),
               if (_supported == true && account != null) ...[
                 if (account.needsRestore)
                   OutlinedButton(
@@ -195,9 +236,11 @@ class _Every1sAccountPanelState extends State<Every1sAccountPanel> {
     return [
       Text(account.email!),
       Text('Bound RustDesk ID: ${account.id}'),
-      Text(date == null
-          ? 'No active subscription'
-          : '${account.active ? "Expires" : "Expired"}: $date'),
+      Text(!account.statusKnown
+          ? 'Subscription status unavailable'
+          : date == null
+              ? 'No active subscription'
+              : '${account.active ? "Expires" : "Expired"}: $date'),
       const SizedBox(height: 8),
       Text('Current relay: ${region.label}'),
       DropdownButton<Every1sRegion>(
@@ -260,6 +303,7 @@ String _errorMessage(String code) {
     'conflicting_device' => 'This RustDesk ID or device is already bound.',
     'service_unconfigured' => 'The requested every1s server is unavailable.',
     'restore_failed' => 'Could not restore the previous network settings.',
+    'host_unavailable' => 'The RustDesk service is unavailable. Try again.',
     'native_unavailable' =>
       'This build does not support every1s device binding.',
     _ => 'Could not complete the every1s request. Try again.',
@@ -288,6 +332,9 @@ class _WindowsEvery1sDevice implements Every1sDevice {
     }
     final error = envelope['error'];
     if (error is String) {
+      if (error == 'native_unavailable') {
+        throw const Every1sFailure('host_unavailable');
+      }
       throw PlatformException(code: 'every1s_native_error', message: error);
     }
     final result = envelope['result'];
@@ -306,8 +353,8 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   Future<bool> _probeSupport() async {
     try {
       return await _request<int>('capabilities')
-              .timeout(const Duration(seconds: 3)) ==
-          1;
+              .timeout(const Duration(seconds: 4)) ==
+          2;
     } on MissingPluginException {
       return false;
     } on PlatformException {
@@ -320,12 +367,27 @@ class _WindowsEvery1sDevice implements Every1sDevice {
   }
 
   @override
+  Future<Every1sSavedSession?> resume(String origin) async {
+    final data =
+        await _request<Map<String, dynamic>>('resume', {'origin': origin});
+    if (data == null) return null;
+    return (
+      email: requiredEvery1sField(data, 'email'),
+      binding: _binding(data),
+      token: requiredEvery1sField(data, 'token'),
+    );
+  }
+
+  @override
   Future<Every1sBinding?> binding(String email) async {
     final data = await _request<Map<String, dynamic>>(
       'binding',
       {'email': email},
     );
-    if (data == null) return null;
+    return data == null ? null : _binding(data);
+  }
+
+  Every1sBinding _binding(Map<String, dynamic> data) {
     final region = Every1sRegion.values.firstWhere(
       (region) => region.code == data['region'],
       orElse: () => throw const Every1sFailure('invalid_response'),
@@ -383,11 +445,14 @@ class _WindowsEvery1sDevice implements Every1sDevice {
 
   @override
   Future<void> applyRelay(String address, Every1sRegion region,
-      {required List<String> allowedRelays}) async {
+      {required List<String> allowedRelays,
+      Every1sCredentials? credentials}) async {
     await _request<Object>('applyRelay', {
       'relay_server': address,
       'region': region.code,
       'relay_servers': allowedRelays,
+      if (credentials != null)
+        'session': {'origin': credentials.origin, 'token': credentials.token},
     });
   }
 

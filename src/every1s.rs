@@ -25,7 +25,9 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_TIMEOUT},
-    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    },
 };
 
 const IPC_CONNECT_MS: u64 = 1_000;
@@ -121,12 +123,22 @@ struct Binding {
 #[derive(Deserialize, Serialize)]
 struct Setup {
     owner_pid: u32,
+    #[serde(default)]
+    owner_sid: String,
     email: String,
     previous: Network,
     managed: Network,
     attested_id: Option<String>,
     #[serde(default)]
     relay_servers: Vec<String>,
+    #[serde(default)]
+    session: Option<SavedSession>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedSession {
+    origin: String,
+    encrypted_token: String,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -175,12 +187,23 @@ impl State {
         }
         Ok(())
     }
+
+    async fn restore_incomplete(&mut self) -> ResultType<()> {
+        if self
+            .setup
+            .as_ref()
+            .is_some_and(|setup| setup.session.is_none())
+        {
+            self.restore().await?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn recover_interrupted() {
     if let Err(error) = async {
         let _guard = RequestGuard::acquire()?;
-        State::load().await?.restore().await
+        State::load().await?.restore_incomplete().await
     }
     .await
     {
@@ -201,7 +224,7 @@ fn watch_account_process(process: OwnedHandle) {
                     if SETUP_GENERATION.load(Ordering::Relaxed) != generation {
                         return;
                     }
-                    match async { State::load().await?.restore().await }.await {
+                    match async { State::load().await?.restore_incomplete().await }.await {
                         Ok(()) => return,
                         Err(error) => hbb_common::throttled_log!(
                             Duration::from_secs(30),
@@ -214,6 +237,23 @@ fn watch_account_process(process: OwnedHandle) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
+}
+
+fn open_account_process(pid: u32) -> ResultType<OwnedHandle> {
+    // SAFETY: OpenProcess returns an owned handle on success.
+    let process = unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )?;
+        OwnedHandle::from_raw_handle(handle.0)
+    };
+    Ok(process)
+}
+
+fn account_process_sid(process: &OwnedHandle) -> ResultType<String> {
+    crate::platform::windows::process_user_sid_string(HANDLE(process.as_raw_handle()))
 }
 
 fn string_arg<'a>(args: &'a Value, name: &str, max_len: usize) -> ResultType<&'a str> {
@@ -285,19 +325,46 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
     let args = &request["args"];
     let peer_pid = peer_pid.context("Windows could not identify the every1s account process")?;
     if method == "capabilities" {
-        return Ok(json!(1));
+        return Ok(json!(2));
     }
 
     let _guard = RequestGuard::acquire()?;
     let mut state = State::load().await?;
-    if state
-        .setup
-        .as_ref()
-        .is_some_and(|setup| setup.owner_pid != peer_pid)
-    {
-        bail!("Another RustDesk process owns the active every1s session");
+    if let Some(setup) = &state.setup {
+        let authorized = if setup.session.is_some() {
+            !setup.owner_sid.is_empty()
+                && account_process_sid(&open_account_process(peer_pid)?)? == setup.owner_sid
+        } else {
+            setup.owner_pid == peer_pid
+        };
+        if !authorized {
+            bail!("Another Windows account or RustDesk process owns the every1s session");
+        }
     }
     match method {
+        "resume" => {
+            let origin = string_arg(args, "origin", 512)?;
+            let Some(setup) = &state.setup else {
+                return Ok(Value::Null);
+            };
+            let Some(saved) = &setup.session else {
+                return Ok(Value::Null);
+            };
+            if saved.origin != origin {
+                return Ok(Value::Null);
+            }
+            let binding = state
+                .bindings
+                .get(&setup.email)
+                .context("Device has no saved binding")?;
+            let token = device::unprotect_session_token(&saved.encrypted_token)?;
+            return Ok(json!({
+                "email": setup.email,
+                "rustdesk_id": binding.rustdesk_id,
+                "region": binding.region,
+                "token": token,
+            }));
+        }
         "binding" => return Ok(serde_json::to_value(state.bindings.get(&email(args)?))?),
         "beginSetup" => {
             let email = email(args)?;
@@ -306,21 +373,20 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
                 key: string_arg(args, "key", 512)?.to_owned(),
                 relay: String::new(),
             };
-            // SAFETY: OpenProcess returns an owned handle on success.
-            let process = unsafe {
-                let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, peer_pid)?;
-                OwnedHandle::from_raw_handle(handle.0)
-            };
+            let process = open_account_process(peer_pid)?;
+            let owner_sid = account_process_sid(&process)?;
             // A journal left by an interrupted attempt still has the real
             // pre-login configuration. Restore it before starting over.
             state.restore().await?;
             state.setup = Some(Setup {
                 owner_pid: peer_pid,
+                owner_sid,
                 email,
                 previous: Network::current(),
                 managed: managed.clone(),
                 attested_id: None,
                 relay_servers: Vec::new(),
+                session: None,
             });
             state.store().await?;
             watch_account_process(process);
@@ -375,6 +441,7 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
             if state.setup()?.email != email {
                 bail!("Device binding does not belong to the active account");
             }
+            state.restore().await?;
             state.bindings.remove(&email);
             state.store().await?;
         }
@@ -382,7 +449,21 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
             let region = region(args)?;
             let relay = string_arg(args, "relay_server", 512)?.to_owned();
             let relay_servers = crate::every1s_relay::configured_relays(args, &relay)?;
+            let saved = if let Some(value) = args.get("session") {
+                let origin = string_arg(value, "origin", 512)?;
+                let token = string_arg(value, "token", 256)?;
+                Some(SavedSession {
+                    origin: origin.to_owned(),
+                    encrypted_token: device::protect_session_token(token)?,
+                })
+            } else {
+                None
+            };
             let setup = state.setup.as_mut().context("Sign in to every1s first")?;
+            if setup.session.is_some() == saved.is_some() {
+                bail!("Invalid every1s session transition");
+            }
+            let completing = saved.is_some();
             let previous = setup.managed.clone();
             let binding = state
                 .bindings
@@ -398,12 +479,18 @@ async fn dispatch(request: Value, peer_pid: Option<u32>) -> ResultType<Value> {
             binding.region = region;
             setup.managed = next.clone();
             setup.relay_servers = relay_servers;
+            if completing {
+                setup.session = saved;
+            }
             if let Err(error) = apply_relay(next, &state).await {
                 previous
                     .apply()
                     .await
                     .context("Could not restore the previous relay settings")?;
                 return Err(error);
+            }
+            if completing {
+                SETUP_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
         }
         "restoreNetwork" => state.restore().await?,
@@ -420,7 +507,8 @@ pub(crate) async fn active_relay() -> ResultType<Option<crate::every1s_relay::Re
     let Some(binding) = state.bindings.get(&setup.email) else {
         return Ok(None);
     };
-    if setup.relay_servers.is_empty()
+    if setup.session.is_none()
+        || setup.relay_servers.is_empty()
         || setup.attested_id.as_deref() != Some(binding.rustdesk_id.as_str())
         || Network::current() != setup.managed
         || Config::get_id() != binding.rustdesk_id
@@ -471,9 +559,16 @@ async fn request_host(request: Value) -> ResultType<Value> {
     };
     let changed_network = matches!(
         request["method"].as_str(),
-        Some("beginSetup" | "applyRelay" | "restoreNetwork")
+        Some("beginSetup" | "applyRelay" | "forgetBinding" | "restoreNetwork")
     );
-    let mut connection = ipc::connect(IPC_CONNECT_MS, "").await?;
+    let mut connection = match ipc::connect(IPC_CONNECT_MS, "").await {
+        Ok(connection) => connection,
+        Err(_) => {
+            // The installed host may be opening a new pipe after a session switch.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            ipc::connect(IPC_CONNECT_MS, "").await?
+        }
+    };
     connection.send(&ipc::Data::Every1sRequest(request)).await?;
     let Some(ipc::Data::Every1sResponse(response)) = connection.next_timeout(wait_ms).await? else {
         bail!("RustDesk host did not respond to the every1s request");

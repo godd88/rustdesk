@@ -110,6 +110,16 @@ fn protect(data: &[u8], encrypt: bool) -> ResultType<ProtectedBuffer> {
     Ok(output)
 }
 
+pub(crate) fn protect_session_token(token: &str) -> ResultType<String> {
+    Ok(STANDARD.encode(protect(token.as_bytes(), true)?.as_slice()))
+}
+
+pub(crate) fn unprotect_session_token(token: &str) -> ResultType<String> {
+    let encrypted = STANDARD.decode(token)?;
+    let plaintext = protect(&encrypted, false)?;
+    Ok(std::str::from_utf8(plaintext.as_slice())?.to_owned())
+}
+
 fn load_key(path: &Path) -> ResultType<Option<sign::SecretKey>> {
     let file = match File::open(path) {
         Ok(file) => file,

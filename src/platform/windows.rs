@@ -102,7 +102,7 @@ mod installer_handoff;
 mod installer_shell;
 mod verified_update;
 mod msi_registry;
-pub(crate) use acl::current_process_user_sid_string;
+pub(crate) use acl::{current_process_user_sid_string, process_user_sid_string};
 pub use acl::{
     set_path_permission, set_path_permission_for_portable_service_shmem_dir,
     set_path_permission_for_portable_service_shmem_file,
@@ -693,7 +693,11 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
-    let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    let mut h_process = if session_id == u32::MAX {
+        NULL
+    } else {
+        launch_server(session_id, true).await.unwrap_or(NULL)
+    };
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
@@ -703,7 +707,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .collect();
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
+            if current_active_session != u32::MAX && session_id != current_active_session {
                 session_id = current_active_session;
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);

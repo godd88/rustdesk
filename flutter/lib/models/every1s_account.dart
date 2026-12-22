@@ -22,9 +22,13 @@ class Every1sFailure implements Exception {
 
 typedef Every1sRegistration = ({String id, String publicKey, String receipt});
 typedef Every1sBinding = ({String id, Every1sRegion region});
+typedef Every1sCredentials = ({String origin, String token});
+typedef Every1sSavedSession =
+    ({String email, Every1sBinding binding, String token});
 
 abstract class Every1sDevice {
   Future<bool> isSupported();
+  Future<Every1sSavedSession?> resume(String origin);
   Future<Every1sBinding?> binding(String email);
 
   // The native service journals the old configuration before applying ID/key.
@@ -37,7 +41,8 @@ abstract class Every1sDevice {
 
   // Applies the address and records the region together in native storage.
   Future<void> applyRelay(String address, Every1sRegion region,
-      {required List<String> allowedRelays});
+      {required List<String> allowedRelays,
+      Every1sCredentials? credentials});
 
   // Restores the journaled settings, disables paid mode, and keeps the binding.
   Future<void> restoreNetwork();
@@ -111,6 +116,7 @@ class Every1sAccount {
   Every1sRegion? _region;
   DateTime? _expiresAt;
   bool _active = false;
+  bool _statusKnown = false;
   bool _needsRestore = false;
 
   String? get email => _email;
@@ -118,10 +124,21 @@ class Every1sAccount {
   Every1sRegion? get region => _region;
   DateTime? get expiresAt => _expiresAt;
   bool get active => _active;
+  bool get statusKnown => _statusKnown;
   bool get isLoggedIn => _token != null;
   bool get needsRestore => _needsRestore;
 
   Future<bool> isSupported() => _device.isSupported();
+
+  Future<void> resume() async {
+    if (isLoggedIn || needsRestore) return;
+    final saved = await _device.resume(_api._origin.origin);
+    if (saved == null) return;
+    _token = saved.token;
+    _email = saved.email;
+    _id = saved.binding.id;
+    _region = saved.binding.region;
+  }
 
   Future<void> login(String inputEmail, String password) async {
     if (isLoggedIn || needsRestore) {
@@ -166,7 +183,8 @@ class Every1sAccount {
         (id: registration.id, region: region),
       );
       await _device.applyRelay(relay.address, region,
-          allowedRelays: relay.allowed);
+          allowedRelays: relay.allowed,
+          credentials: (origin: _api._origin.origin, token: token));
       _id = registration.id;
     } catch (_) {
       await _restore();
@@ -178,6 +196,7 @@ class Every1sAccount {
     _region = region;
     _expiresAt = status.expiresAt;
     _active = status.active;
+    _statusKnown = true;
     _needsRestore = false;
   }
 
@@ -192,6 +211,7 @@ class Every1sAccount {
     final status = _readStatus(response);
     _expiresAt = status.expiresAt;
     _active = status.active;
+    _statusKnown = true;
   }
 
   Future<void> unbind() async {
@@ -223,6 +243,7 @@ class Every1sAccount {
     _region = null;
     _expiresAt = null;
     _active = false;
+    _statusKnown = false;
     await _restore();
   }
 

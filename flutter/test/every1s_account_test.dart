@@ -102,6 +102,28 @@ void main() {
     expect(account.isLoggedIn, isFalse);
     expect(device.currentBinding, isNull);
   });
+
+  test('a reopened account can change region without sending a password',
+      () async {
+    final device = _Device()
+      ..currentBinding = (id: '100101', region: Every1sRegion.northAmerica)
+      ..savedSession = (
+        email: 'user@example.test',
+        binding: (id: '100101', region: Every1sRegion.northAmerica),
+        token: 'test-token',
+      );
+    final account = _account(device, (request) {
+      expect(request.url.pathSegments.last, 'region');
+      expect(request.headers['authorization'], 'Bearer test-token');
+      return _json({'relay_server': 'eu.relay.example.test'});
+    });
+
+    await account.resume();
+    expect(account.email, 'user@example.test');
+    await account.selectRegion(Every1sRegion.europe);
+    expect(account.region, Every1sRegion.europe);
+    expect(device.calls, ['relay:eu.relay.example.test']);
+  });
 }
 
 Every1sAccount _account(
@@ -133,11 +155,15 @@ class _Device implements Every1sDevice {
   final bool supported;
   final calls = <String>[];
   Every1sBinding? currentBinding;
+  Every1sSavedSession? savedSession;
   String? digest;
   List<String> allowedRelays = [];
 
   @override
   Future<bool> isSupported() async => supported;
+
+  @override
+  Future<Every1sSavedSession?> resume(String origin) async => savedSession;
 
   @override
   Future<Every1sBinding?> binding(String email) async => currentBinding;
@@ -170,7 +196,8 @@ class _Device implements Every1sDevice {
 
   @override
   Future<void> applyRelay(String address, Every1sRegion region,
-      {required List<String> allowedRelays}) async {
+      {required List<String> allowedRelays,
+      Every1sCredentials? credentials}) async {
     this.allowedRelays = allowedRelays;
     currentBinding = (id: currentBinding!.id, region: region);
     calls.add('relay:$address');

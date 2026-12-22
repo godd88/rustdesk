@@ -159,6 +159,12 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (isWindows && every1sApiUrl.isNotEmpty) {
+      unawaited(Every1sAccountPanel.initialize().then<void>((_) {},
+          onError: (Object _, StackTrace __) {
+        // The account panel reports service and configuration errors when opened.
+      }));
+    }
     _videoConnTimer =
         periodic_immediate(Duration(milliseconds: 1000), () async {
       if (!mounted) {
